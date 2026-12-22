@@ -7,15 +7,21 @@
 import { parseArgs } from 'node:util';
 import { hashPassword } from '../auth/password.js';
 import { pool } from './pool.js';
-import type { RowDataPacket } from 'mysql2';
+import type { Connection, RowDataPacket } from 'mysql2/promise';
 
-export async function upsertUser(name: string, email: string, role: string, password: string) {
-  const [roles] = await pool.query<RowDataPacket[]>('SELECT code FROM roles ORDER BY id');
+export async function upsertUser(
+  name: string,
+  email: string,
+  role: string,
+  password: string,
+  db: Pick<Connection, 'query'> = pool,
+) {
+  const [roles] = await db.query<RowDataPacket[]>('SELECT code FROM roles ORDER BY id');
   if (!roles.some((r) => r.code === role)) throw new Error(`Role must be one of: ${roles.map((r) => r.code).join(', ')}`);
   if (password.length < 8) throw new Error('Password must be at least 8 characters');
 
   const hash = await hashPassword(password);
-  await pool.query(
+  await db.query(
     `INSERT INTO users (name, email, password_hash, role_id)
      VALUES (?, ?, ?, (SELECT id FROM roles WHERE code = ?))
      ON DUPLICATE KEY UPDATE name = VALUES(name), password_hash = VALUES(password_hash),

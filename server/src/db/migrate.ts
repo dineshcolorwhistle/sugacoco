@@ -14,7 +14,33 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 // Works from both src/db (tsx) and dist/db (built).
 const migrationsDir = path.resolve(here, '../../migrations');
 
-async function main() {
+function migrationLockName() {
+  return `sugacoco_mig_${env.db.name}`.slice(0, 64);
+}
+
+/**
+ * Serialize migration/seed execution across concurrent app boots using a MySQL advisory lock.
+ */
+export async function withAdvisoryLock<T>(
+  conn: Pick<mysql.Connection, 'query'>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const lockName = migrationLockName();
+  const [[row]] = await conn.query<mysql.RowDataPacket[]>(
+    'SELECT GET_LOCK(?, 30) AS acquired',
+    [lockName],
+  );
+  if (Number(row?.acquired) !== 1) {
+    throw new Error('Timed out waiting for database migration lock');
+  }
+  try {
+    return await fn();
+  } finally {
+    await conn.query('SELECT RELEASE_LOCK(?)', [lockName]).catch(() => {});
+  }
+}
+
+async function connectForMigration(): Promise<mysql.Connection> {
   const base = {
     host: env.db.host,
     port: env.db.port,
@@ -23,43 +49,65 @@ async function main() {
     multipleStatements: true,
   };
 
-  // Create the database if missing (dev). On hosting the panel usually creates it.
-  const admin = await mysql.createConnection(base);
-  await admin.query(
-    `CREATE DATABASE IF NOT EXISTS \`${env.db.name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`,
-  );
-  await admin.end();
-
-  const conn = await mysql.createConnection({ ...base, database: env.db.name });
-  // The app keeps every time in UTC (db/pool.ts). Without this, NOW() / CURRENT_TIMESTAMP inside a migration
-  // would be written in the database server's local time.
-  await conn.query("SET time_zone = '+00:00'");
-  await conn.query(`
-    CREATE TABLE IF NOT EXISTS schema_migrations (
-      name VARCHAR(255) PRIMARY KEY,
-      applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )`);
-
-  const [rows] = await conn.query<mysql.RowDataPacket[]>('SELECT name FROM schema_migrations');
-  const applied = new Set(rows.map((r) => r.name as string));
-
-  const files = (await fs.readdir(migrationsDir)).filter((f) => f.endsWith('.sql')).sort();
-  let count = 0;
-
-  for (const file of files) {
-    if (applied.has(file)) continue;
-    const sql = await fs.readFile(path.join(migrationsDir, file), 'utf8');
-    console.log(`Applying ${file} ...`);
-    await conn.query(sql);
-    await conn.query('INSERT INTO schema_migrations (name) VALUES (?)', [file]);
-    count++;
+  try {
+    return await mysql.createConnection({ ...base, database: env.db.name });
+  } catch (err) {
+    // On managed hosting (Hostinger/Webuzo), the database is pre-created and the DB user
+    // may lack global CREATE DATABASE permission; only create automatically if missing (dev).
+    if ((err as { code?: string }).code !== 'ER_BAD_DB_ERROR') throw err;
+    const admin = await mysql.createConnection(base);
+    try {
+      const safeDb = env.db.name.replace(/`/g, '``');
+      await admin.query(
+        `CREATE DATABASE IF NOT EXISTS \`${safeDb}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`,
+      );
+    } finally {
+      await admin.end();
+    }
+    return await mysql.createConnection({ ...base, database: env.db.name });
   }
-
-  console.log(count ? `Done. ${count} migration(s) applied.` : 'Database is up to date.');
-  await conn.end();
 }
 
-main().catch((err) => {
-  console.error('Migration failed:', err.message);
-  process.exit(1);
-});
+export async function runMigrations(): Promise<number> {
+  const conn = await connectForMigration();
+  try {
+    return await withAdvisoryLock(conn, async () => {
+      // The app keeps every time in UTC (db/pool.ts). Without this, NOW() / CURRENT_TIMESTAMP inside a migration
+      // would be written in the database server's local time.
+      await conn.query("SET time_zone = '+00:00'");
+      await conn.query(`
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+          name VARCHAR(255) PRIMARY KEY,
+          applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )`);
+
+      const [rows] = await conn.query<mysql.RowDataPacket[]>('SELECT name FROM schema_migrations');
+      const applied = new Set(rows.map((r) => r.name as string));
+
+      const files = (await fs.readdir(migrationsDir)).filter((f) => f.endsWith('.sql')).sort();
+      let count = 0;
+
+      for (const file of files) {
+        if (applied.has(file)) continue;
+        const sql = await fs.readFile(path.join(migrationsDir, file), 'utf8');
+        console.log(`Applying ${file} ...`);
+        await conn.query(sql);
+        await conn.query('INSERT INTO schema_migrations (name) VALUES (?)', [file]);
+        count++;
+      }
+
+      console.log(count ? `Done. ${count} migration(s) applied.` : 'Database is up to date.');
+      return count;
+    });
+  } finally {
+    await conn.end().catch(() => {});
+  }
+}
+
+const isMain = !!process.argv[1]?.replace(/\\/g, '/').match(/migrate\.(ts|js)$/);
+if (isMain) {
+  runMigrations().catch((err) => {
+    console.error('Migration failed:', err.message);
+    process.exit(1);
+  });
+}
